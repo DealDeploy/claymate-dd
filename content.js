@@ -1,7 +1,7 @@
 /**
- * ClayMate Lite - Chrome Extension
+ * ClayMate DD - Chrome Extension
  * Copy and paste table schemas between Clay tables
- * Free version - no cloud features, no account storage
+ * DealDeploy fork with waterfall support
  */
 
 (function() {
@@ -73,7 +73,7 @@
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ message: response.statusText }));
-      console.error('[ClayMate Lite] API Error:', {
+      console.error('[ClayMate DD] API Error:', {
         endpoint,
         status: response.status,
         error
@@ -101,12 +101,400 @@
       typeSettings: sourceConfig.typeSettings
     };
 
-    console.log(`[ClayMate Lite] Creating source "${sourceConfig.name}"`);
+    console.log(`[ClayMate DD] Creating source "${sourceConfig.name}"`);
 
     return clayApi(`/sources`, {
       method: 'POST',
       body: JSON.stringify(payload)
     });
+  }
+
+  async function createWaterfall(tableId, waterfallConfig) {
+    console.log('[ClayMate DD] Waterfall config received:', JSON.stringify(waterfallConfig, null, 2));
+
+    // Transform portable schema format (steps) to Clay API format (waterfallConfigs)
+    const steps = waterfallConfig.steps || [];
+
+    if (steps.length === 0) {
+      throw new Error('Waterfall must have at least one step');
+    }
+
+    const waterfallConfigs = steps.map(step => {
+      // Transform inputsBinding: replace {{input_name}} with actual field IDs from requiredInputsBinding
+      const transformedInputsBinding = (step.inputsBinding || []).map(binding => {
+        let formulaText = binding.formulaText || '';
+
+        // Replace any {{input_name}} references with the actual field reference
+        // from requiredInputsBinding
+        for (const reqInput of (waterfallConfig.requiredInputsBinding || [])) {
+          const pattern = new RegExp(`\\{\\{${reqInput.name}\\}\\}`, 'g');
+          formulaText = formulaText.replace(pattern, reqInput.formulaText);
+        }
+
+        return {
+          name: binding.name,
+          formulaText
+        };
+      });
+
+      const config = {
+        type: 'actionConfig',
+        name: step.name || 'Step',
+        actionKey: step.actionKey,
+        actionPackageId: step.actionPackageId,
+        inputsBinding: transformedInputsBinding
+      };
+
+      // Include attributePath if specified (e.g., "email" for email waterfalls)
+      if (step.attributePath) {
+        config.attributePath = step.attributePath;
+      } else if (step.outputFormulaText) {
+        // Extract from outputFormulaText like "{{output}}?.email" -> "email"
+        // or "{{output}}?.data?.email" -> "data?.email"
+        const match = step.outputFormulaText.match(/\{\{output\}\}\?\.(.+)$/);
+        if (match) {
+          config.attributePath = match[1];
+        }
+      }
+
+      // Include authAccountId if user provided a real one
+      if (step.authAccountId && step.authAccountId.startsWith('aa_') && !step.authAccountId.includes('placeholder')) {
+        config.authAccountId = step.authAccountId;
+      }
+
+      return config;
+    });
+
+    // Build inputCombination: map each required input to actions that use it
+    // This tells Clay which actions consume which inputs
+    const inputCombination = (waterfallConfig.requiredInputsBinding || []).map(reqInput => {
+      // Find all actions that use this input
+      const actionIds = steps
+        .filter(step => {
+          // Check if this step uses this required input
+          return (step.inputsBinding || []).some(binding => {
+            // The binding's formulaText contains a reference to this input name
+            return binding.formulaText && binding.formulaText.includes(`{{${reqInput.name}}}`);
+          });
+        })
+        .map(step => `${step.actionPackageId}/${step.actionKey}`);
+
+      return {
+        actionIds,
+        inputSemanticType: reqInput.name
+      };
+    });
+
+    const payload = {
+      waterfallFieldName: waterfallConfig.name,
+      waterfallGroupName: waterfallConfig.name,
+      requiredInputsBinding: waterfallConfig.requiredInputsBinding || [],
+      inputCombination,
+      waterfallConfigs,
+      runAsButton: false,
+      attributionData: { created_from: 'claymate_dd_extension' }
+    };
+
+    console.log(`[ClayMate DD] Creating waterfall "${waterfallConfig.name}" with ${waterfallConfigs.length} steps`);
+    console.log('[ClayMate DD] API payload:', JSON.stringify(payload, null, 2));
+
+    return clayApi(`/tables/${tableId}/waterfall/v2`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  // ===========================================
+  // WATERFALL CONSOLIDATION
+  // ===========================================
+
+  /**
+   * Detect and consolidate chained action columns into native waterfall columns.
+   * This transforms the verbose pattern of individual actions + conditionals + picker formula
+   * into a single waterfall column with steps[].
+   */
+  function consolidateWaterfalls(columns) {
+    const waterfallGroups = detectWaterfallGroups(columns);
+
+    if (waterfallGroups.length === 0) {
+      return columns;
+    }
+
+    console.log(`[ClayMate DD] Found ${waterfallGroups.length} waterfall group(s) to consolidate`);
+
+    // Build set of column indexes to remove
+    const indexesToRemove = new Set();
+    const consolidatedWaterfalls = [];
+
+    for (const group of waterfallGroups) {
+      // Mark all columns in this group for removal
+      for (const col of group.actionColumns) {
+        indexesToRemove.add(col.index);
+      }
+      for (const col of group.validateColumns) {
+        indexesToRemove.add(col.index);
+      }
+      indexesToRemove.add(group.pickerFormula.index);
+
+      // Build the consolidated waterfall column
+      const waterfall = buildConsolidatedWaterfall(group);
+      consolidatedWaterfalls.push({
+        waterfall,
+        insertAtIndex: group.actionColumns[0].index
+      });
+    }
+
+    // Filter out removed columns and insert waterfalls
+    let result = columns.filter(col => !indexesToRemove.has(col.index));
+
+    // Insert consolidated waterfalls at appropriate positions
+    for (const { waterfall, insertAtIndex } of consolidatedWaterfalls) {
+      // Find the right position (after columns that should come before it)
+      const insertPos = result.findIndex(col => col.index > insertAtIndex);
+      if (insertPos === -1) {
+        result.push(waterfall);
+      } else {
+        result.splice(insertPos, 0, waterfall);
+      }
+    }
+
+    // Re-index columns
+    result = result.map((col, idx) => ({ ...col, index: idx }));
+
+    console.log(`[ClayMate DD] Consolidated ${columns.length} columns to ${result.length} columns`);
+
+    return result;
+  }
+
+  /**
+   * Detect waterfall patterns in the column list.
+   * Returns groups of columns that should be consolidated.
+   */
+  function detectWaterfallGroups(columns) {
+    const groups = [];
+
+    // Find formula columns with formulaType: "waterfall" (the picker formulas)
+    const pickerFormulas = columns.filter(col =>
+      col.type === 'formula' &&
+      col.typeSettings?.formulaType === 'waterfall' &&
+      col.typeSettings?.formulaWaterfall?.length > 1
+    );
+
+    for (const picker of pickerFormulas) {
+      const group = analyzeWaterfallGroup(picker, columns);
+      if (group && group.actionColumns.length >= 2) {
+        groups.push(group);
+      }
+    }
+
+    return groups;
+  }
+
+  /**
+   * Analyze a picker formula to find all its related action/validate columns.
+   */
+  function analyzeWaterfallGroup(pickerFormula, columns) {
+    const waterfallFormulas = pickerFormula.typeSettings.formulaWaterfall;
+    const actionColumns = [];
+    const validateColumns = [];
+    const outputPaths = [];
+
+    // Extract column references from each waterfall formula entry
+    for (const entry of waterfallFormulas) {
+      const formula = entry.formula;
+
+      // Extract primary column reference: {{@Column Name}}
+      const colRefs = formula.match(/\{\{@([^}]+)\}\}/g) || [];
+      if (colRefs.length === 0) continue;
+
+      // First reference is typically the action column
+      const firstRef = colRefs[0].replace(/\{\{@/, '').replace(/\}\}/, '');
+      const actionCol = columns.find(c => c.name === firstRef && c.type === 'action');
+
+      if (actionCol && !actionColumns.find(a => a.index === actionCol.index)) {
+        actionColumns.push(actionCol);
+
+        // Extract the output path from the formula
+        // e.g., "{{@Find Work Email (Hunter)}}?.email" -> "?.email"
+        const outputMatch = formula.match(/\{\{@[^}]+\}\}(\??\.[a-zA-Z0-9_.?\[\]]+)?/);
+        const outputPath = outputMatch ? (outputMatch[1] || '') : '';
+        outputPaths.push(outputPath);
+
+        // Look for associated validate column
+        const validateName = firstRef.replace(/Find\s+/, 'Validate ').replace(/\s*\([^)]+\)/, match => {
+          const provider = match.replace(/[()]/g, '').trim();
+          return ` ${provider}`;
+        });
+
+        // Also try simpler pattern: "Validate X" where X is the provider name
+        const providerMatch = firstRef.match(/\(([^)]+)\)/);
+        if (providerMatch) {
+          const provider = providerMatch[1];
+          const validateCol = columns.find(c =>
+            c.name.toLowerCase().includes('validate') &&
+            c.name.toLowerCase().includes(provider.toLowerCase()) &&
+            c.type === 'action'
+          );
+          if (validateCol && !validateColumns.find(v => v.index === validateCol.index)) {
+            validateColumns.push(validateCol);
+          }
+        }
+      }
+    }
+
+    // Verify this is a true waterfall pattern (actions have conditional chains)
+    const hasConditionalChain = actionColumns.slice(1).some(col =>
+      col.typeSettings?.conditionalRunFormulaText?.length > 50
+    );
+
+    if (!hasConditionalChain && actionColumns.length > 1) {
+      // Could still be a waterfall if actions reference each other
+      const firstActionName = actionColumns[0]?.name;
+      const referencesFirst = actionColumns.slice(1).some(col => {
+        const cond = col.typeSettings?.conditionalRunFormulaText || '';
+        return cond.includes(`{{@${firstActionName}}}`);
+      });
+
+      if (!referencesFirst) {
+        return null; // Not a waterfall pattern
+      }
+    }
+
+    if (actionColumns.length < 2) {
+      return null;
+    }
+
+    return {
+      pickerFormula,
+      actionColumns,
+      validateColumns,
+      outputPaths,
+      dataType: pickerFormula.typeSettings.dataTypeSettings?.type || 'text',
+      waterfallType: pickerFormula.typeSettings.waterfallType
+    };
+  }
+
+  /**
+   * Build a consolidated waterfall column from a group.
+   */
+  function buildConsolidatedWaterfall(group) {
+    const { pickerFormula, actionColumns, validateColumns, outputPaths, dataType, waterfallType } = group;
+
+    // Extract common inputs from the first action column
+    const firstAction = actionColumns[0];
+    const requiredInputsBinding = extractRequiredInputs(actionColumns);
+
+    // Build steps from action columns
+    const steps = actionColumns.map((action, idx) => {
+      const outputPath = outputPaths[idx] || '';
+      const outputFormula = `{{output}}${outputPath}`;
+
+      // Find associated validate column
+      const validateCol = validateColumns.find(v => {
+        const providerMatch = action.name.match(/\(([^)]+)\)/);
+        if (providerMatch) {
+          return v.name.toLowerCase().includes(providerMatch[1].toLowerCase());
+        }
+        return false;
+      });
+
+      // Convert inputsBinding references from {{@Column}} to {{input_name}}
+      const inputsBinding = convertInputsToWaterfallFormat(
+        action.typeSettings?.inputsBinding || [],
+        requiredInputsBinding
+      );
+
+      return {
+        name: extractProviderName(action.name),
+        actionKey: action.typeSettings?.actionKey,
+        actionVersion: action.typeSettings?.actionVersion || 1,
+        actionPackageId: action.typeSettings?.actionPackageId,
+        inputsBinding,
+        outputFormulaText: outputFormula,
+        useAsCacheKey: false,
+        authAccountId: action.typeSettings?.authAccountId || 'aa_placeholder'
+      };
+    });
+
+    return {
+      index: firstAction.index,
+      name: pickerFormula.name,
+      type: 'waterfall',
+      typeSettings: {
+        requiredInputsBinding,
+        steps,
+        dataTypeSettings: { type: dataType }
+      }
+    };
+  }
+
+  /**
+   * Extract common required inputs from all action columns.
+   */
+  function extractRequiredInputs(actionColumns) {
+    const inputsMap = new Map();
+
+    for (const action of actionColumns) {
+      const inputs = action.typeSettings?.inputsBinding || [];
+      for (const input of inputs) {
+        // Only include column references, not static values
+        if (input.formulaText?.includes('{{@')) {
+          const existing = inputsMap.get(input.name);
+          if (!existing) {
+            inputsMap.set(input.name, input);
+          }
+        }
+      }
+    }
+
+    return Array.from(inputsMap.values());
+  }
+
+  /**
+   * Convert action inputsBinding from {{@Column}} format to {{input_name}} format.
+   */
+  function convertInputsToWaterfallFormat(actionInputs, requiredInputs) {
+    return actionInputs.map(input => {
+      let formulaText = input.formulaText;
+
+      // Check if this references a column that's in requiredInputs
+      const colMatch = formulaText?.match(/\{\{@([^}]+)\}\}/);
+      if (colMatch) {
+        const colName = colMatch[1];
+        // Find the required input that references this column
+        const reqInput = requiredInputs.find(r =>
+          r.formulaText?.includes(`{{@${colName}}}`)
+        );
+        if (reqInput) {
+          // Replace {{@Column}} with {{input_name}}
+          formulaText = formulaText.replace(
+            `{{@${colName}}}`,
+            `{{${reqInput.name}}}`
+          );
+        }
+      }
+
+      return {
+        name: input.name,
+        formulaText
+      };
+    });
+  }
+
+  /**
+   * Extract provider name from action column name.
+   * e.g., "Find Work Email (Hunter)" -> "Hunter"
+   */
+  function extractProviderName(actionName) {
+    const match = actionName.match(/\(([^)]+)\)/);
+    if (match) {
+      return match[1];
+    }
+    // Fall back to cleaning up the name
+    return actionName
+      .replace(/^Find\s+/, '')
+      .replace(/^Enrich\s+/, '')
+      .replace(/^Get\s+/, '');
   }
 
   // ===========================================
@@ -151,7 +539,7 @@
       });
     }
 
-    console.log(`[ClayMate Lite] Fetched ${fields.length} fields`);
+    console.log(`[ClayMate DD] Fetched ${fields.length} fields`);
 
     // Fetch source details for source columns
     const sourceColumns = fields.filter(f => f.type === 'source');
@@ -165,7 +553,7 @@
             );
             field.sourceDetails = sourceDetails;
           } catch (error) {
-            console.warn(`[ClayMate Lite] Failed to fetch source details for "${field.name}"`);
+            console.warn(`[ClayMate DD] Failed to fetch source details for "${field.name}"`);
           }
         }
       }
@@ -177,7 +565,9 @@
   /**
    * Convert schema to portable format
    */
-  function schemaToPortable(fields, fieldOrder) {
+  function schemaToPortable(fields, fieldOrder, options = {}) {
+    const { consolidate = true } = options;
+
     const fieldIdToIndex = {};
     fieldOrder.forEach((id, index) => {
       fieldIdToIndex[id] = index;
@@ -199,7 +589,7 @@
       }
     });
 
-    const portableFields = fields.map((field, index) => {
+    let portableFields = fields.map((field, index) => {
       const portable = {
         index,
         name: field.name,
@@ -230,10 +620,15 @@
       return portable;
     });
 
+    // Consolidate chained actions into native waterfalls
+    if (consolidate) {
+      portableFields = consolidateWaterfalls(portableFields);
+    }
+
     return {
       version: '1.0',
       exportedAt: new Date().toISOString(),
-      columnCount: fields.length,
+      columnCount: portableFields.length,
       columns: portableFields
     };
   }
@@ -320,7 +715,7 @@
     const payload = {
       ...fieldConfig,
       activeViewId: viewId,
-      attributionData: { created_from: 'claymate_free_extension' }
+      attributionData: { created_from: 'claymate_dd_extension' }
     };
 
     if (fieldConfig.type === 'text') {
@@ -366,7 +761,8 @@
       'text': 'text',
       'action': 'action',
       'formula': 'formula',
-      'source': 'source'
+      'source': 'source',
+      'waterfall': 'waterfall'
     };
     return typeMap[portableType] || 'text';
   }
@@ -460,7 +856,7 @@
 
     const sortedColumns = sortByDependencies(portableSchema.columns);
 
-    console.log(`[ClayMate Lite] Creating ${sortedColumns.length} columns...`);
+    console.log(`[ClayMate DD] Creating ${sortedColumns.length} columns...`);
 
     const context = getTableContext();
     const workspaceId = context.workspaceId;
@@ -507,7 +903,7 @@
                 }
               }
             } catch (sourceError) {
-              console.error(`[ClayMate Lite] Failed to create source "${sourceDetail.name}":`, sourceError.message);
+              console.error(`[ClayMate DD] Failed to create source "${sourceDetail.name}":`, sourceError.message);
             }
 
             await new Promise(r => setTimeout(r, 150));
@@ -532,6 +928,30 @@
             }
           } else {
             throw new Error('No sources were created successfully');
+          }
+        } else if (colType === 'waterfall' && col.typeSettings) {
+          // Transform requiredInputsBinding references back to field IDs
+          const transformedSettings = transformColumnNameReferences(
+            JSON.parse(JSON.stringify(col.typeSettings)),
+            nameToId,
+            sourceNameToDataRef
+          );
+
+          // Steps' inputsBinding uses {{input_name}} format referencing requiredInputsBinding
+          // Clay resolves these at runtime - do NOT transform to field IDs
+          const result = await createWaterfall(tableId, {
+            name: col.name,
+            requiredInputsBinding: transformedSettings.requiredInputsBinding,
+            steps: transformedSettings.steps || [],
+            dataTypeSettings: transformedSettings.dataTypeSettings,
+            conditionalRunFormulaText: transformedSettings.conditionalRunFormulaText
+          });
+
+          results.push({ success: true, name: col.name, result, type: 'waterfall' });
+
+          const fieldId = result.field?.id || result.id;
+          if (fieldId) {
+            nameToId[col.name] = fieldId;
           }
         } else {
           const fieldConfig = {
@@ -560,7 +980,7 @@
           }
         }
       } catch (error) {
-        console.error(`[ClayMate Lite] Failed to create "${col.name}":`, error.message);
+        console.error(`[ClayMate DD] Failed to create "${col.name}":`, error.message);
         results.push({ success: false, name: col.name, error: error.message });
       }
 
@@ -575,21 +995,21 @@
   // ===========================================
 
   function injectUI() {
-    if (document.getElementById('claymate-free-container')) return;
+    if (document.getElementById('claymate-dd-container')) return;
 
     const container = document.createElement('div');
-    container.id = 'claymate-free-container';
+    container.id = 'claymate-dd-container';
 
     const iconUrl = chrome.runtime.getURL('icon.png');
 
     container.innerHTML = `
-      <button id="claymate-free-toggle" title="ClayMate Lite">
-        <img src="${iconUrl}" alt="ClayMate Lite" />
+      <button id="claymate-dd-toggle" title="ClayMate DD">
+        <img src="${iconUrl}" alt="ClayMate DD" />
       </button>
 
-      <div id="claymate-free-panel">
+      <div id="claymate-dd-panel">
         <div class="ctc-header">
-          <h3>ClayMate Lite</h3>
+          <h3>ClayMate DD</h3>
           <button class="ctc-close" id="ctc-close">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
               <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/>
@@ -671,8 +1091,8 @@
     document.body.appendChild(container);
 
     // Event listeners
-    const toggleBtn = document.getElementById('claymate-free-toggle');
-    const panel = document.getElementById('claymate-free-panel');
+    const toggleBtn = document.getElementById('claymate-dd-toggle');
+    const panel = document.getElementById('claymate-dd-panel');
     const closeBtn = document.getElementById('ctc-close');
     const copyBtn = document.getElementById('ctc-copy-btn');
     const exportBtn = document.getElementById('ctc-export-btn');
@@ -979,7 +1399,7 @@
       setTimeout(injectUI, 1000);
     }
 
-    console.log('[ClayMate Lite] Extension loaded');
+    console.log('[ClayMate DD] Extension loaded');
   }
 
   init();
