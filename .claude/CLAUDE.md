@@ -20,6 +20,13 @@ ClayMate Lite exports Clay tables as portable JSON schemas. Column references us
   "columns": [
     { "index": 0, "name": "Column Name", "type": "text", "typeSettings": {...} },
     { "index": 1, "name": "Another Column", "type": "formula", "typeSettings": {...} }
+  ],
+  "updates": [
+    {
+      "target": { "fieldId": "f_existing", "name": "Optional debug name" },
+      "type": "formula",
+      "typeSettings": { "...": "full replacement object" }
+    }
   ]
 }
 ```
@@ -30,6 +37,7 @@ ClayMate Lite exports Clay tables as portable JSON schemas. Column references us
 | `exportedAt` | ISO timestamp of export |
 | `columnCount` | Number of columns |
 | `columns` | Array of column definitions |
+| `updates` | Optional array of PATCH operations for existing fields |
 
 ---
 
@@ -156,6 +164,60 @@ Multi-step enrichment chain that tries providers in sequence until one succeeds.
 - `requiredInputsBinding` references table columns via `{{@ColumnName}}`
 - `steps[].inputsBinding` can reference required inputs by name (`{{full_name}}`) or previous step outputs (`{{output}}`, `{{steps[0].output}}`)
 - `authAccountId` values must be replaced with your own connected account IDs
+
+---
+
+## Update Operations (`updates[]`)
+
+Use `updates[]` to modify existing columns by field ID during import. These run after `columns[]` creation.
+
+```json
+{
+  "updates": [
+    {
+      "target": {
+        "fieldId": "f_abc123",
+        "name": "B2B Software Status"
+      },
+      "type": "action",
+      "typeSettings": {
+        "actionKey": "use-ai",
+        "actionVersion": 1,
+        "actionPackageId": "67ba01e9-1898-4e7d-afe7-7ebe24819a57",
+        "inputsBinding": [
+          { "name": "prompt", "formulaText": "\"New prompt text\"" }
+        ],
+        "dataTypeSettings": { "type": "json" },
+        "authAccountId": "aa_xxx"
+      }
+    },
+    {
+      "target": {
+        "fieldId": "f_def456",
+        "name": "Is Blank"
+      },
+      "type": "formula",
+      "typeSettings": {
+        "dataTypeSettings": { "type": "boolean" },
+        "formulaType": "text",
+        "formulaText": "!!({{@Company Name}} || \"\")"
+      }
+    }
+  ]
+}
+```
+
+Rules:
+- `fieldId` (top-level), `target.fieldId`, or `target.name` is required. If only `target.name` is provided, ClayMate resolves it to a field ID from the table's existing columns.
+- `type` and `typeSettings` are required.
+- `typeSettings` should be a full replacement object (not partial diff keys).
+- Portable references are supported in update payloads and resolved on import:
+  - `{{@Column Name}}` -> `{{f_xxx}}`
+  - `{{@source:Source Name}}` -> source data field reference
+
+Clay API contract used by the extension:
+- `PATCH /v3/tables/{tableId}/fields/{fieldId}`
+- Body shape: `{ "type": "...", "typeSettings": { ... }, "name?": "...", "description?": "..." }`
 
 ---
 
