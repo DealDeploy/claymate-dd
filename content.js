@@ -711,6 +711,20 @@
   // CREATE TABLE COLUMNS
   // ===========================================
 
+  function buildSourceNameToDataRefMap(fields = []) {
+    const sourceNameToDataRef = {};
+    fields.forEach(field => {
+      if (field.type === 'source' && field.sourceDetails) {
+        field.sourceDetails.forEach(source => {
+          if (source.dataFieldId) {
+            sourceNameToDataRef[field.name] = source.dataFieldId;
+          }
+        });
+      }
+    });
+    return sourceNameToDataRef;
+  }
+
   async function createField(tableId, viewId, fieldConfig) {
     const payload = {
       ...fieldConfig,
@@ -751,6 +765,26 @@
 
     return clayApi(`/tables/${tableId}/fields`, {
       method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  async function updateField(tableId, fieldId, updateConfig) {
+    const payload = {
+      type: updateConfig.type,
+      typeSettings: updateConfig.typeSettings
+    };
+
+    if (typeof updateConfig.name === 'string') {
+      payload.name = updateConfig.name;
+    }
+
+    if (updateConfig.description !== undefined) {
+      payload.description = updateConfig.description;
+    }
+
+    return clayApi(`/tables/${tableId}/fields/${fieldId}`, {
+      method: 'PATCH',
       body: JSON.stringify(payload)
     });
   }
@@ -847,14 +881,17 @@
 
     const results = [];
 
+    const columns = Array.isArray(portableSchema.columns) ? portableSchema.columns : [];
+    const updates = Array.isArray(portableSchema.updates) ? portableSchema.updates : [];
+
     const nameToId = {};
     existingFields.forEach(f => {
       nameToId[f.name] = f.id;
     });
 
-    const sourceNameToDataRef = {};
+    const sourceNameToDataRef = buildSourceNameToDataRefMap(existingFields);
 
-    const sortedColumns = sortByDependencies(portableSchema.columns);
+    const sortedColumns = sortByDependencies(columns);
 
     console.log(`[ClayMate DD] Creating ${sortedColumns.length} columns...`);
 
@@ -920,7 +957,7 @@
             };
 
             const result = await createField(tableId, viewId, fieldConfig);
-            results.push({ success: true, name: col.name, result, type: 'source' });
+            results.push({ success: true, operation: 'create', name: col.name, result, type: 'source' });
 
             const fieldId = result.field?.id || result.id;
             if (fieldId) {
@@ -947,7 +984,7 @@
             conditionalRunFormulaText: transformedSettings.conditionalRunFormulaText
           });
 
-          results.push({ success: true, name: col.name, result, type: 'waterfall' });
+          results.push({ success: true, operation: 'create', name: col.name, result, type: 'waterfall' });
 
           const fieldId = result.field?.id || result.id;
           if (fieldId) {
@@ -972,7 +1009,7 @@
           }
 
           const result = await createField(tableId, viewId, fieldConfig);
-          results.push({ success: true, name: col.name, result });
+          results.push({ success: true, operation: 'create', name: col.name, result });
 
           const fieldId = result.field?.id || result.id;
           if (fieldId) {
@@ -981,7 +1018,73 @@
         }
       } catch (error) {
         console.error(`[ClayMate DD] Failed to create "${col.name}":`, error.message);
-        results.push({ success: false, name: col.name, error: error.message });
+        results.push({ success: false, operation: 'create', name: col.name, error: error.message });
+      }
+
+      await new Promise(r => setTimeout(r, 150));
+    }
+
+    if (updates.length > 0) {
+      console.log(`[ClayMate DD] Updating ${updates.length} columns...`);
+    }
+
+    for (const update of updates) {
+      let fieldId = getUpdateFieldId(update);
+      const label = update.name || update.target?.name || fieldId;
+
+      // Resolve name → fieldId if fieldId not provided
+      if (!fieldId && update.target?.name) {
+        fieldId = nameToId[update.target.name];
+        if (!fieldId) {
+          console.error(`[ClayMate DD] Cannot resolve "${update.target.name}" — column not found in table`);
+          results.push({ success: false, operation: 'update', name: label, error: `Column "${update.target.name}" not found in table` });
+          continue;
+        }
+      }
+
+      try {
+        const transformedTypeSettings = transformColumnNameReferences(
+          JSON.parse(JSON.stringify(update.typeSettings)),
+          nameToId,
+          sourceNameToDataRef
+        );
+
+        const updateConfig = {
+          type: update.type,
+          typeSettings: transformedTypeSettings
+        };
+
+        if (typeof update.name === 'string') {
+          updateConfig.name = update.name;
+        }
+
+        if (update.description !== undefined) {
+          updateConfig.description = update.description;
+        }
+
+        const result = await updateField(tableId, fieldId, updateConfig);
+        results.push({
+          success: true,
+          operation: 'update',
+          name: label,
+          fieldId,
+          type: update.type,
+          result
+        });
+
+        const updatedName = result?.name || update.name;
+        if (updatedName) {
+          nameToId[updatedName] = fieldId;
+        }
+      } catch (error) {
+        console.error(`[ClayMate DD] Failed to update "${label}" (${fieldId}):`, error.message);
+        results.push({
+          success: false,
+          operation: 'update',
+          name: label,
+          fieldId,
+          error: error.message
+        });
       }
 
       await new Promise(r => setTimeout(r, 150));
@@ -1081,7 +1184,7 @@
             </button>
             <div id="ctc-paste-status" class="ctc-status"></div>
             <div class="ctc-info">
-              Note: This will create new columns. Existing columns won't be modified.
+              Note: This creates columns from <code>columns[]</code>. If your schema includes <code>updates[]</code>, matching field IDs will be updated.
             </div>
           </div>
         </div>
@@ -1167,6 +1270,80 @@
     const el = document.getElementById(elementId);
     el.textContent = message;
     el.className = `ctc-status ${type}`;
+  }
+
+  function getUpdateFieldId(update) {
+    if (typeof update?.fieldId === 'string' && update.fieldId.trim() !== '') {
+      return update.fieldId.trim();
+    }
+    if (typeof update?.target?.fieldId === 'string' && update.target.fieldId.trim() !== '') {
+      return update.target.fieldId.trim();
+    }
+    return '';
+  }
+
+  function validatePortableSchema(schema) {
+    const errors = [];
+    const hasColumnsKey = Object.prototype.hasOwnProperty.call(schema, 'columns');
+    const hasUpdatesKey = Object.prototype.hasOwnProperty.call(schema, 'updates');
+    const hasColumns = Array.isArray(schema.columns);
+    const hasUpdates = Array.isArray(schema.updates);
+
+    if (!hasColumnsKey && !hasUpdatesKey) {
+      errors.push('Schema must include columns[] or updates[]');
+      return errors;
+    }
+
+    if (hasColumnsKey && !hasColumns) {
+      errors.push('Invalid schema: columns must be an array');
+    }
+
+    if (hasUpdatesKey && !hasUpdates) {
+      errors.push('Invalid schema: updates must be an array');
+    }
+
+    if (hasColumns && hasUpdates && schema.columns.length === 0 && schema.updates.length === 0) {
+      errors.push('Schema must include at least one create or update operation');
+    }
+
+    if (hasColumnsKey && hasColumns && !hasUpdatesKey && schema.columns.length === 0) {
+      errors.push('Schema must include at least one column');
+    }
+
+    if (hasUpdatesKey && hasUpdates && !hasColumnsKey && schema.updates.length === 0) {
+      errors.push('Schema must include at least one update');
+    }
+
+    if (hasUpdates) {
+      schema.updates.forEach((update, index) => {
+        if (!update || typeof update !== 'object' || Array.isArray(update)) {
+          errors.push(`updates[${index}] must be an object`);
+          return;
+        }
+
+        if (update.target !== undefined && (!update.target || typeof update.target !== 'object' || Array.isArray(update.target))) {
+          errors.push(`updates[${index}].target must be an object`);
+        }
+
+        const hasFieldId = !!getUpdateFieldId(update);
+        const hasTargetName = typeof update.target?.name === 'string' && update.target.name.trim() !== '';
+        if (!hasFieldId && !hasTargetName) {
+          errors.push(`updates[${index}] requires fieldId, target.fieldId, or target.name`);
+        }
+
+        if (typeof update.type !== 'string' || update.type.trim() === '') {
+          errors.push(`updates[${index}].type is required`);
+        } else if (!['text', 'action', 'formula', 'source', 'waterfall'].includes(update.type)) {
+          errors.push(`updates[${index}].type is invalid`);
+        }
+
+        if (!update.typeSettings || typeof update.typeSettings !== 'object' || Array.isArray(update.typeSettings)) {
+          errors.push(`updates[${index}].typeSettings must be an object`);
+        }
+      });
+    }
+
+    return errors;
   }
 
   async function handleCopy() {
@@ -1358,23 +1535,31 @@
         return;
       }
 
-      if (!schema.columns || !Array.isArray(schema.columns)) {
-        showStatus('ctc-paste-status', 'Invalid schema: missing columns array', 'error');
+      const validationErrors = validatePortableSchema(schema);
+      if (validationErrors.length > 0) {
+        showStatus('ctc-paste-status', validationErrors[0], 'error');
         return;
       }
 
-      pasteBtn.innerHTML = '<span class="ctc-spinner"></span> Creating...';
+      pasteBtn.innerHTML = '<span class="ctc-spinner"></span> Applying...';
       pasteBtn.disabled = true;
 
       const results = await createFieldsFromSchema(context.tableId, context.viewId, schema);
 
-      const successful = results.filter(r => r.success).length;
+      const created = results.filter(r => r.success && r.operation === 'create').length;
+      const updated = results.filter(r => r.success && r.operation === 'update').length;
       const failed = results.filter(r => !r.success).length;
 
+      const summaryParts = [];
+      if (created > 0) summaryParts.push(`created ${created}`);
+      if (updated > 0) summaryParts.push(`updated ${updated}`);
+      if (summaryParts.length === 0) summaryParts.push('No changes');
+      const summary = summaryParts.join(', ');
+
       if (failed === 0) {
-        showStatus('ctc-paste-status', `Created ${successful} columns. Refresh to see them.`, 'success');
+        showStatus('ctc-paste-status', `${summary}. Refresh to see changes.`, 'success');
       } else {
-        showStatus('ctc-paste-status', `Created ${successful}, failed ${failed}. Check console.`, 'info');
+        showStatus('ctc-paste-status', `${summary}, failed ${failed}. Check console.`, 'info');
       }
 
     } catch (error) {

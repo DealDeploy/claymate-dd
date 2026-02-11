@@ -28,6 +28,7 @@ Done! The ClayMate icon appears on any Clay table page.
 | **Export JSON** | Download schema as a file |
 | **Import JSON** | Load schema from a file |
 | **Create Columns** | Build columns from pasted JSON |
+| **Update Columns** | Patch existing fields via `updates[]` using field IDs |
 
 ### Why Use ClayMate Lite?
 
@@ -78,6 +79,27 @@ Schemas are JSON files you can save, share, and version control:
   ]
 }
 ```
+
+To update existing columns during import, add an optional top-level `updates` array:
+
+```json
+{
+  "updates": [
+    {
+      "target": { "fieldId": "f_existing_field_id", "name": "Optional Label" },
+      "type": "formula",
+      "typeSettings": {
+        "formulaText": "!!({{@Company Name}} || \"\")",
+        "formulaType": "text",
+        "dataTypeSettings": { "type": "boolean" }
+      }
+    }
+  ]
+}
+```
+
+Imports support `columns[]` (create), `updates[]` (patch), or both in one run.
+For `updates[]`, you can target fields with either `fieldId` (top-level) or `target.fieldId`.
 
 See `.claude/CLAUDE.md` for the full format reference.
 
