@@ -6,6 +6,8 @@ This document describes the JSON schema format used by ClayMate Lite for copying
 
 ClayMate Lite exports Clay tables as portable JSON schemas. Column references use names instead of IDs, so schemas can be imported into any table.
 
+**Automatic Waterfall Consolidation:** When exporting, ClayMate automatically detects and consolidates verbose action chains (multiple actions with conditional fallbacks + a picker formula) into native waterfall columns. This reduces complexity from 20+ columns to a single waterfall column.
+
 ---
 
 ## Schema Structure
@@ -115,6 +117,46 @@ Data source like webhooks or find companies/people actions.
 }
 ```
 
+### Waterfall
+
+Multi-step enrichment chain that tries providers in sequence until one succeeds.
+
+```json
+{
+  "index": 5,
+  "name": "Find work email",
+  "type": "waterfall",
+  "typeSettings": {
+    "requiredInputsBinding": [
+      { "name": "full_name", "formulaText": "{{@Full Name}}" },
+      { "name": "company_domain", "formulaText": "{{@Domain}}" }
+    ],
+    "steps": [
+      {
+        "name": "Apollo Person V2 (search)",
+        "actionKey": "apollo-person-v2",
+        "actionVersion": 2,
+        "actionPackageId": "ap_x8FuMGKk1sYI",
+        "inputsBinding": [
+          { "name": "first_name", "formulaText": "FIRST_NAME({{full_name}})" },
+          { "name": "person_domain", "formulaText": "{{company_domain}}" }
+        ],
+        "conditionalRunFormulaText": "",
+        "outputFormulaText": "{{output}}?.email",
+        "useAsCacheKey": false,
+        "authAccountId": "aa_xxx"
+      }
+    ],
+    "dataTypeSettings": { "type": "email" }
+  }
+}
+```
+
+**Notes:**
+- `requiredInputsBinding` references table columns via `{{@ColumnName}}`
+- `steps[].inputsBinding` can reference required inputs by name (`{{full_name}}`) or previous step outputs (`{{output}}`, `{{steps[0].output}}`)
+- `authAccountId` values must be replaced with your own connected account IDs
+
 ---
 
 ## Reference Syntax
@@ -166,12 +208,119 @@ Data source like webhooks or find companies/people actions.
 
 1. **Start with inputs** - Text columns that receive data
 2. **Add transformations** - Formulas that clean or extract data
-3. **Then enrichments** - Action columns that call APIs
+3. **Then enrichments** - Use waterfall columns for multi-provider enrichment
 4. **Finally extractions** - Formulas that pull fields from enrichment results
 
 When generating action columns, use placeholder values for `actionKey`, `actionPackageId`, and `authAccountId`. Users will need to:
 - Export an existing table with that integration to get the correct IDs
 - Or manually configure the action in Clay after import
+
+---
+
+## Waterfall Columns (IMPORTANT)
+
+**Always use native waterfall columns** when trying multiple providers for the same data type (email, LinkedIn URL, phone, etc.).
+
+### ❌ WRONG: Chained Actions with Conditionals
+
+Do NOT generate individual action columns with cascading `conditionalRunFormulaText`:
+
+```json
+// BAD - Creates 28+ columns for what should be 1
+{ "type": "action", "name": "Find Email (Hunter)", ... },
+{ "type": "action", "name": "Validate Hunter", ... },
+{ "type": "action", "name": "Find Email (Apollo)", "conditionalRunFormulaText": "!({{@Find Email (Hunter)}}...)" },
+{ "type": "action", "name": "Validate Apollo", ... },
+// ... 20 more columns ...
+{ "type": "formula", "name": "Work Email", "formulaType": "waterfall", "formulaWaterfall": [...] }
+```
+
+Problems with this pattern:
+- Creates exponentially complex conditional logic
+- Hard to maintain and modify
+- Wastes credits if validation logic has bugs
+- Formula columns with `formulaType: "waterfall"` only pick values, don't control execution
+
+### ✅ CORRECT: Native Waterfall Column
+
+Use a single `type: "waterfall"` column with `steps[]`:
+
+```json
+{
+  "index": 5,
+  "name": "Work Email",
+  "type": "waterfall",
+  "typeSettings": {
+    "requiredInputsBinding": [
+      { "name": "full_name", "formulaText": "{{@Full Name}}" },
+      { "name": "company_domain", "formulaText": "{{@Company Domain}}" },
+      { "name": "linkedin_url", "formulaText": "{{@LinkedIn URL}}" }
+    ],
+    "steps": [
+      {
+        "name": "Hunter",
+        "actionKey": "find-email-v2",
+        "actionVersion": 1,
+        "actionPackageId": "9cfc7721-5c91-423b-a0b0-4cc1f42c6089",
+        "inputsBinding": [
+          { "name": "full_name", "formulaText": "{{full_name}}" },
+          { "name": "domain", "formulaText": "{{company_domain}}" }
+        ],
+        "outputFormulaText": "{{output}}?.email",
+        "authAccountId": "aa_placeholder"
+      },
+      {
+        "name": "Apollo",
+        "actionKey": "apollo-person-v2",
+        "actionVersion": 2,
+        "actionPackageId": "ap_x8FuMGKk1sYI",
+        "inputsBinding": [
+          { "name": "first_name", "formulaText": "FIRST_NAME({{full_name}})" },
+          { "name": "person_domain", "formulaText": "{{company_domain}}" }
+        ],
+        "outputFormulaText": "{{output}}?.email",
+        "authAccountId": "aa_placeholder"
+      },
+      {
+        "name": "Findymail",
+        "actionKey": "findymail-find-work-email",
+        "actionVersion": 1,
+        "actionPackageId": "9515bb04-4267-4074-94eb-653545c3c38f",
+        "inputsBinding": [
+          { "name": "full_name", "formulaText": "{{full_name}}" },
+          { "name": "company_domain", "formulaText": "{{company_domain}}" }
+        ],
+        "outputFormulaText": "{{output}}?.email",
+        "authAccountId": "aa_placeholder"
+      }
+    ],
+    "dataTypeSettings": { "type": "email" }
+  }
+}
+```
+
+### Waterfall Reference Syntax
+
+Inside waterfall steps, references work differently:
+
+| Context | Pattern | Example |
+|---------|---------|---------|
+| `requiredInputsBinding` | `{{@Column Name}}` | `{{@Full Name}}` |
+| `steps[].inputsBinding` | `{{input_name}}` | `{{full_name}}` |
+| `steps[].outputFormulaText` | `{{output}}` | `{{output}}?.email` |
+| Previous step output | `{{steps[N].output}}` | `{{steps[0].output}}?.verified` |
+
+### When to Use Waterfalls
+
+Use a waterfall column when:
+- Finding the same data type (email, LinkedIn, phone) from multiple providers
+- Each provider should only run if previous ones failed
+- You want Clay to handle the fallback logic automatically
+
+Do NOT use waterfalls for:
+- Single-provider enrichments (use action columns)
+- Parallel enrichments that should all run (use separate action columns)
+- Sequential enrichments where each step builds on the previous (use action columns with dependencies)
 
 ---
 

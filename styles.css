@@ -1,6 +1,6 @@
-/* ClayMate Free Extension Styles */
+/* ClayMate DD Extension Styles */
 
-#claymate-free-container {
+#claymate-dd-container {
   position: fixed;
   bottom: 20px;
   right: 20px;
@@ -8,7 +8,7 @@
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 }
 
-#claymate-free-toggle {
+#claymate-dd-toggle {
   width: 48px;
   height: 48px;
   border-radius: 12px;
@@ -23,18 +23,18 @@
   overflow: hidden;
 }
 
-#claymate-free-toggle:hover {
+#claymate-dd-toggle:hover {
   transform: scale(1.08);
 }
 
-#claymate-free-toggle img {
+#claymate-dd-toggle img {
   width: 48px;
   height: 48px;
   border-radius: 12px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
 }
 
-#claymate-free-panel {
+#claymate-dd-panel {
   position: absolute;
   bottom: 60px;
   right: 0;
@@ -46,7 +46,7 @@
   overflow: hidden;
 }
 
-#claymate-free-panel.open {
+#claymate-dd-panel.open {
   display: block;
   animation: slideUp 0.2s ease-out;
 }
