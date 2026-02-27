@@ -796,6 +796,7 @@
       'action': 'action',
       'formula': 'formula',
       'source': 'source',
+      'select': 'text',
       'waterfall': 'waterfall'
     };
     return typeMap[portableType] || 'text';
@@ -991,12 +992,14 @@
             nameToId[col.name] = fieldId;
           }
         } else {
+          const isSelect = col.type === 'select';
           const fieldConfig = {
             name: col.name,
             type: colType
           };
 
-          if (col.typeSettings) {
+          // Select columns: omit typeSettings from creation (Clay rejects select options on POST)
+          if (col.typeSettings && !isSelect) {
             if (hasDependencies) {
               fieldConfig.typeSettings = transformColumnNameReferences(
                 JSON.parse(JSON.stringify(col.typeSettings)),
@@ -1014,6 +1017,14 @@
           const fieldId = result.field?.id || result.id;
           if (fieldId) {
             nameToId[col.name] = fieldId;
+
+            // Select columns: update with select typeSettings after creation
+            if (isSelect && col.typeSettings) {
+              await updateField(tableId, fieldId, {
+                type: 'text',
+                typeSettings: col.typeSettings
+              });
+            }
           }
         }
       } catch (error) {
