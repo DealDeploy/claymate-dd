@@ -195,6 +195,44 @@
       attributionData: { created_from: 'claymate_dd_extension' }
     };
 
+    // Optional native validation and waterfall behavior controls
+    if (waterfallConfig.safeToSend !== undefined) {
+      payload.safeToSend = waterfallConfig.safeToSend;
+    }
+    if (waterfallConfig.requireValidationSuccess !== undefined) {
+      payload.requireValidationSuccess = waterfallConfig.requireValidationSuccess;
+    }
+    if (waterfallConfig.validationActionConfig) {
+      payload.validationActionConfig = waterfallConfig.validationActionConfig;
+    }
+    if (waterfallConfig.includeCatchAll !== undefined) {
+      payload.includeCatchAll = waterfallConfig.includeCatchAll;
+    }
+    if (waterfallConfig.excludeDisposable !== undefined) {
+      payload.excludeDisposable = waterfallConfig.excludeDisposable;
+    }
+    if (waterfallConfig.excludeRoleBased !== undefined) {
+      payload.excludeRoleBased = waterfallConfig.excludeRoleBased;
+    }
+    if (waterfallConfig.maxConsecutiveIdenticalNotFound !== undefined) {
+      payload.maxConsecutiveIdenticalNotFound = waterfallConfig.maxConsecutiveIdenticalNotFound;
+    }
+    if (waterfallConfig.truncateOutput !== undefined) {
+      payload.truncateOutput = waterfallConfig.truncateOutput;
+    }
+    if (waterfallConfig.attributeEnum) {
+      payload.attributeEnum = waterfallConfig.attributeEnum;
+    }
+    if (waterfallConfig.hideFromViews !== undefined) {
+      payload.hideFromViews = waterfallConfig.hideFromViews;
+    }
+    if (waterfallConfig.createDataProviderField !== undefined) {
+      payload.createDataProviderField = waterfallConfig.createDataProviderField;
+    }
+    if (waterfallConfig.mobilePhoneOnly !== undefined) {
+      payload.mobilePhoneOnly = waterfallConfig.mobilePhoneOnly;
+    }
+
     console.log(`[ClayMate DD] Creating waterfall "${waterfallConfig.name}" with ${waterfallConfigs.length} steps`);
     console.log('[ClayMate DD] API payload:', JSON.stringify(payload, null, 2));
 
@@ -982,7 +1020,20 @@
             requiredInputsBinding: transformedSettings.requiredInputsBinding,
             steps: transformedSettings.steps || [],
             dataTypeSettings: transformedSettings.dataTypeSettings,
-            conditionalRunFormulaText: transformedSettings.conditionalRunFormulaText
+            conditionalRunFormulaText: transformedSettings.conditionalRunFormulaText,
+            // Optional native waterfall validation settings
+            safeToSend: transformedSettings.safeToSend,
+            requireValidationSuccess: transformedSettings.requireValidationSuccess,
+            validationActionConfig: transformedSettings.validationActionConfig,
+            includeCatchAll: transformedSettings.includeCatchAll,
+            excludeDisposable: transformedSettings.excludeDisposable,
+            excludeRoleBased: transformedSettings.excludeRoleBased,
+            maxConsecutiveIdenticalNotFound: transformedSettings.maxConsecutiveIdenticalNotFound,
+            truncateOutput: transformedSettings.truncateOutput,
+            attributeEnum: transformedSettings.attributeEnum,
+            hideFromViews: transformedSettings.hideFromViews,
+            createDataProviderField: transformedSettings.createDataProviderField,
+            mobilePhoneOnly: transformedSettings.mobilePhoneOnly
           });
 
           results.push({ success: true, operation: 'create', name: col.name, result, type: 'waterfall' });
@@ -990,6 +1041,63 @@
           const fieldId = result.field?.id || result.id;
           if (fieldId) {
             nameToId[col.name] = fieldId;
+
+            // Waterfall POST creates providers but doesn't set input mappings.
+            // PATCH the field to apply requiredInputsBinding + conditionalRun + dataType.
+            const patchSettings = {};
+            if (transformedSettings.requiredInputsBinding) {
+              patchSettings.requiredInputsBinding = transformedSettings.requiredInputsBinding;
+            }
+            if (transformedSettings.conditionalRunFormulaText) {
+              patchSettings.conditionalRunFormulaText = transformedSettings.conditionalRunFormulaText;
+            }
+            if (transformedSettings.dataTypeSettings) {
+              patchSettings.dataTypeSettings = transformedSettings.dataTypeSettings;
+            }
+            if (transformedSettings.safeToSend !== undefined) {
+              patchSettings.safeToSend = transformedSettings.safeToSend;
+            }
+            if (transformedSettings.requireValidationSuccess !== undefined) {
+              patchSettings.requireValidationSuccess = transformedSettings.requireValidationSuccess;
+            }
+            if (transformedSettings.validationActionConfig) {
+              patchSettings.validationActionConfig = transformedSettings.validationActionConfig;
+            }
+            if (transformedSettings.includeCatchAll !== undefined) {
+              patchSettings.includeCatchAll = transformedSettings.includeCatchAll;
+            }
+            if (transformedSettings.excludeDisposable !== undefined) {
+              patchSettings.excludeDisposable = transformedSettings.excludeDisposable;
+            }
+            if (transformedSettings.excludeRoleBased !== undefined) {
+              patchSettings.excludeRoleBased = transformedSettings.excludeRoleBased;
+            }
+            if (transformedSettings.maxConsecutiveIdenticalNotFound !== undefined) {
+              patchSettings.maxConsecutiveIdenticalNotFound = transformedSettings.maxConsecutiveIdenticalNotFound;
+            }
+            if (transformedSettings.truncateOutput !== undefined) {
+              patchSettings.truncateOutput = transformedSettings.truncateOutput;
+            }
+            if (transformedSettings.attributeEnum) {
+              patchSettings.attributeEnum = transformedSettings.attributeEnum;
+            }
+            if (transformedSettings.hideFromViews !== undefined) {
+              patchSettings.hideFromViews = transformedSettings.hideFromViews;
+            }
+            if (transformedSettings.createDataProviderField !== undefined) {
+              patchSettings.createDataProviderField = transformedSettings.createDataProviderField;
+            }
+            if (transformedSettings.mobilePhoneOnly !== undefined) {
+              patchSettings.mobilePhoneOnly = transformedSettings.mobilePhoneOnly;
+            }
+
+            if (Object.keys(patchSettings).length > 0) {
+              console.log(`[ClayMate DD] PATCHing waterfall "${col.name}" with input mappings + run condition`);
+              await updateField(tableId, fieldId, {
+                type: 'waterfall',
+                typeSettings: patchSettings
+              });
+            }
           }
         } else {
           const isSelect = col.type === 'select';
